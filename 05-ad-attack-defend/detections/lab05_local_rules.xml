@@ -1,0 +1,125 @@
+<!-- Lab 05 custom Wazuh rules (/var/ossec/etc/rules/local_rules.xml on WAZUH02) -->
+<!-- Tested on Wazuh 4.14 with Windows Server 2022 DC01 and Windows 11 CLIENT01 -->
+
+<group name="local,sysmon,tuning,">
+
+  <!-- PowerShell's own execution-policy test file, created by the Wazuh SCA scan -->
+  <rule id="100100" level="0">
+    <if_sid>92201</if_sid>
+    <field name="win.eventdata.targetFilename" type="pcre2">(?i)Temp[\\]+__PSScriptPolicyTest_\w+\.\w+\.ps1$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)SysWOW64[\\]+WindowsPowerShell[\\]+v1\.0[\\]+powershell\.exe$</field>
+    <field name="win.eventdata.user" type="pcre2">(?i)^NT AUTHORITY[\\]+SYSTEM$</field>
+    <description>Tuning: Wazuh SCA scan - PowerShell policy test file (benign)</description>
+  </rule>
+
+  <!-- Processes the Wazuh SCA scan launches from the agent's folder -->
+  <rule id="100101" level="0">
+    <if_sid>92066, 92031, 92021</if_sid>
+    <field name="win.eventdata.currentDirectory" type="pcre2">(?i)^C:[\\]+Program Files \(x86\)[\\]+ossec-agent[\\]*$</field>
+    <field name="win.eventdata.user" type="pcre2">(?i)^NT AUTHORITY[\\]+SYSTEM$</field>
+    <description>Tuning: Wazuh SCA scan - checks run from agent folder (benign)</description>
+  </rule>
+
+</group>
+
+<group name="local,windows,lab05,">
+
+  <!-- Building block: Kerberos pre-authentication failed (4771) -->
+  <rule id="100200" level="5">
+    <if_sid>60104</if_sid>
+    <field name="win.system.eventID">^4771$</field>
+    <description>Kerberos pre-auth failed for $(win.eventdata.targetUserName) from $(win.eventdata.ipAddress)</description>
+    <mitre><id>T1110</id></mitre>
+  </rule>
+
+  <!-- Detection: many DIFFERENT accounts failing from ONE source = password spray -->
+  <rule id="100201" level="12" frequency="5" timeframe="300">
+    <if_matched_sid>100200</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <different_field>win.eventdata.targetUserName</different_field>
+    <description>Possible password spray: Kerberos failures for 5+ different accounts from $(win.eventdata.ipAddress) within 5 minutes</description>
+    <mitre><id>T1110.003</id></mitre>
+    <group>password_spray,</group>
+  </rule>
+
+  <!-- Building block: Kerberos ticket granted (4768), normally silent -->
+  <rule id="100202" level="0">
+    <if_sid>60103</if_sid>
+    <field name="win.system.eventID">^4768$</field>
+    <field name="win.eventdata.targetUserName" type="pcre2" negate="yes">\$$</field>
+    <description>Kerberos TGT issued to $(win.eventdata.targetUserName)</description>
+  </rule>
+
+  <!-- Detection: a successful login from the SAME source after a spray = likely compromise -->
+  <rule id="100203" level="14" timeframe="600">
+    <if_sid>100202</if_sid>
+    <if_matched_sid>100201</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <description>Password spray likely SUCCEEDED: $(win.eventdata.targetUserName) received a Kerberos ticket from $(win.eventdata.ipAddress) after a spray from the same source</description>
+    <mitre><id>T1110.003</id><id>T1078</id></mitre>
+    <group>password_spray,</group>
+  </rule>
+
+</group>
+
+<group name="local,windows,lab05,ntlm,">
+
+  <!-- Detection: logon failures (4625) for 5+ DIFFERENT accounts from ONE source = password spray (NTLM path) -->
+  <rule id="100205" level="12" frequency="5" timeframe="300" ignore="300">
+    <if_matched_sid>60122</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <different_field>win.eventdata.targetUserName</different_field>
+    <description>Possible password spray (NTLM): logon failures for 5+ different accounts from $(win.eventdata.ipAddress) within 5 minutes</description>
+    <mitre><id>T1110.003</id></mitre>
+    <group>password_spray,</group>
+  </rule>
+
+  <!-- Building block: successful network logon (4624, type 3) by a user, not a computer account -->
+  <rule id="100206" level="3">
+    <if_group>authentication_success</if_group>
+    <field name="win.system.eventID">^4624$</field>
+    <field name="win.eventdata.logonType">^3$</field>
+    <field name="win.eventdata.targetUserName" type="pcre2" negate="yes">\$$|^ANONYMOUS LOGON$</field>
+    <description>Network logon success: $(win.eventdata.targetUserName) from $(win.eventdata.ipAddress)</description>
+  </rule>
+
+  <!-- Detection: successful logon from the SAME source after an NTLM spray = likely compromise -->
+  <rule id="100207" level="14" timeframe="600">
+    <if_sid>100206</if_sid>
+    <if_matched_sid>100205</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <description>Password spray likely SUCCEEDED (NTLM): $(win.eventdata.targetUserName) logged on from $(win.eventdata.ipAddress) after a spray from the same source</description>
+    <mitre><id>T1110.003</id><id>T1078</id></mitre>
+    <group>password_spray,</group>
+  </rule>
+
+</group>
+
+<group name="local,windows,lab05,kerberoast,">
+
+  <!-- Detection: RC4 service ticket requested for a USER account = Kerberoasting -->
+  <rule id="100210" level="12">
+    <if_sid>60106, 92651</if_sid>
+    <field name="win.system.eventID">^4769$</field>
+    <field name="win.eventdata.ticketEncryptionType">^0x17$</field>
+    <field name="win.eventdata.serviceName" type="pcre2" negate="yes">\$$|^krbtgt$</field>
+    <description>Possible Kerberoasting: RC4 service ticket for account $(win.eventdata.serviceName) requested by $(win.eventdata.targetUserName) from $(win.eventdata.ipAddress)</description>
+    <mitre><id>T1558.003</id></mitre>
+    <group>kerberoasting,</group>
+  </rule>
+
+</group>
+
+<group name="local,windows,lab05,asrep,">
+
+  <!-- Detection: TGT issued with NO pre-authentication (preAuthType 0) = AS-REP roasting -->
+  <rule id="100211" level="12">
+    <if_sid>100202</if_sid>
+    <field name="win.eventdata.preAuthType">^0$</field>
+    <field name="win.eventdata.status">^0x0$</field>
+    <description>Possible AS-REP roasting: Kerberos ticket issued to $(win.eventdata.targetUserName) WITHOUT pre-authentication, requested from $(win.eventdata.ipAddress)</description>
+    <mitre><id>T1558.004</id></mitre>
+    <group>asrep_roasting,</group>
+  </rule>
+
+</group>
